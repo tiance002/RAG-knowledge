@@ -312,6 +312,26 @@ def _compact_duplicate_source_bodies(prepared):
             or messages[0].get('role') != 'system'
             or not isinstance(messages[0].get('content'), str)):
         return prepared
+    # Most requests have no exact duplicate bodies. Check only citation bodies
+    # before searching the full prompt for source headers, blocks and overlaps.
+    seen_bodies = set()
+    has_duplicate_body = False
+    for citation in prepared.citations:
+        try:
+            body = citation.get('content')
+        except (AttributeError, TypeError):
+            return prepared
+        if not isinstance(body, str) or not body:
+            return prepared
+        try:
+            if body in seen_bodies:
+                has_duplicate_body = True
+            seen_bodies.add(body)
+        except TypeError:
+            return prepared
+    if not has_duplicate_body:
+        return prepared
+
     text = messages[0]['content']
     spans = []
     aliases = set()

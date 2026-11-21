@@ -1,5 +1,6 @@
 """Isolated exact-body prompt candidate; offline transport and receipt checks."""
 import asyncio
+from collections import UserDict
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -98,6 +99,104 @@ def raw_prepared(citations, text):
     return PreparedGroundedRequest(messages, citations,
         dict(request_chars=request_chars(messages), evidence_body_chars=100,
              evidence_with_labels_chars=100), messages)
+
+
+class ScanCountingText(str):
+    """Count source-block scans without changing the prompt's string value."""
+
+    def __new__(cls, value):
+        instance = super().__new__(cls, value)
+        instance.scans = []
+        return instance
+
+    def find(self, *args, **kwargs):
+        self.scans.append('find')
+        return super().find(*args, **kwargs)
+
+    def count(self, *args, **kwargs):
+        self.scans.append('count')
+        return super().count(*args, **kwargs)
+
+
+@pytest.mark.parametrize('problem', ['none', 'absent', 'repeated', 'alias'])
+def test_unique_bodies_return_original_without_prompt_scans(setup, problem):
+    llm, messages, citations = setup
+    citations[1]['content'] += 'different'
+    text = gg._build_grounded_request(llm, messages, citations, register=False)[0]
+    if problem == 'absent':
+        text = text.replace('[E8] 来源：', '[other] 来源：')
+    elif problem == 'repeated':
+        text += '\n' + text
+    elif problem == 'alias':
+        citations[1]['source_alias'] = 'E1'
+    prompt = ScanCountingText(text)
+    prepared = raw_prepared(citations, prompt)
+    snapshot = deepcopy(prepared)
+    assert gg._compact_duplicate_source_bodies(prepared) is prepared
+    assert prepared == snapshot
+    assert prompt.scans == []
+
+
+class UnhashableBody(str):
+    __hash__ = None
+
+
+@pytest.mark.parametrize('invalid', [None, '', [], {}, 1, UnhashableBody('text')])
+@pytest.mark.parametrize('after_duplicate', [False, True])
+def test_invalid_body_precheck_fails_closed_without_scans(setup, invalid, after_duplicate):
+    llm, messages, citations = setup
+    text = gg._build_grounded_request(llm, messages, citations, register=False)[0]
+    if after_duplicate:
+        citations.append(dict(source_alias='E9', content=invalid))
+    else:
+        citations[1]['content'] = invalid
+    prompt = ScanCountingText(text)
+    prepared = raw_prepared(citations, prompt)
+    snapshot = deepcopy(prepared)
+    assert gg._compact_duplicate_source_bodies(prepared) is prepared
+    assert prepared == snapshot
+    assert prompt.scans == []
+
+
+def test_duplicate_bodies_keep_existing_block_scans_and_receipt(setup):
+    llm, messages, citations = setup
+    text = gg._build_grounded_request(llm, messages, citations, register=False)[0]
+    prompt = ScanCountingText(text)
+    prepared = raw_prepared(citations, prompt)
+    compacted = gg._compact_duplicate_source_bodies(prepared)
+    assert prompt.scans == ['find', 'count', 'count'] * len(citations)
+    assert compacted is not prepared
+    assert compacted.citations is prepared.citations
+    assert compacted.routing_messages is prepared.routing_messages
+    assert compacted.original_messages is prepared.messages
+    assert compacted.summary['duplicate_body_compaction'] == {
+        'version': 'exact-source-body-v1',
+        'original_request_chars': request_chars(prepared.messages),
+        'saved_request_chars': request_chars(prepared.messages) - request_chars(compacted.messages),
+        'source_alias_map': [{'source_alias': 'E8', 'same_body_as': 'E1'}],
+    }
+
+
+def test_mapping_citations_keep_duplicate_compaction(setup):
+    llm, messages, citations = setup
+    text = gg._build_grounded_request(llm, messages, citations, register=False)[0]
+    expected = gg._compact_duplicate_source_bodies(raw_prepared(citations, text))
+    mapped = raw_prepared([UserDict(citation) for citation in citations], text)
+    actual = gg._compact_duplicate_source_bodies(mapped)
+    assert actual.messages == expected.messages
+    assert actual.summary == expected.summary
+    assert actual.citations is mapped.citations
+
+
+@pytest.mark.parametrize('invalid', [None, [], 'citation', 1])
+def test_malformed_citation_precheck_fails_closed(setup, invalid):
+    llm, messages, citations = setup
+    text = gg._build_grounded_request(llm, messages, citations, register=False)[0]
+    citations.append(invalid)
+    prompt = ScanCountingText(text)
+    prepared = raw_prepared(citations, prompt)
+    assert gg._compact_duplicate_source_bodies(prepared) is prepared
+    assert prompt.scans == []
 
 
 @pytest.mark.parametrize('problem', ['absent', 'repeated', 'overlap', 'alias', 'nontext'])
