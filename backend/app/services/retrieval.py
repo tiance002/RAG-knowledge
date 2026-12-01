@@ -31,6 +31,7 @@ from app.services.vector_store import VectorStoreService, VectorPageBudgetExceed
 from app.services.embedding import EmbeddingService
 from app.services.bm25 import BM25Index, get_bm25_index
 from app.services.query_expansion import distinct_queries, expand_queries
+from app.services import rsi_code_policy
 from app.services.retrieval_budget import (
     RetrievalBudget, RetrievalBudgetExpired, RequestQueryVectors, fair_depths,
     active_retrieval_budget as _active_retrieval_budget,
@@ -240,7 +241,10 @@ def weighted_rrf(
     """
     merged = {}
     routes = (
-        ("vector", sorted(vector_results, key=lambda r: (-r["score"], r["id"])), vector_weight),
+        ("vector", rsi_code_policy.order_candidates(
+            rsi_code_policy.order_vector_retrieval,
+            sorted(vector_results, key=lambda r: (-r["score"], r["id"])),
+            priority=lambda row: row["score"]), vector_weight),
         ("bm25", bm25_results, bm25_weight),
     )
     for route, rows, weight in routes:
@@ -315,7 +319,7 @@ def deduplicate_results(
             # approximate text similarity.
             if re.findall(r'[+\-−]?\d+(?:[.,]\d+)*', content) != re.findall(r'[+\-−]?\d+(?:[.,]\d+)*', seen):
                 continue
-            sim = jaccard_similarity(content, seen)
+            sim = same_source_duplicate_score(content, seen)
             if sim > similarity_threshold:
                 is_duplicate = True
                 similar_removed.append({"candidate_id": chunk_id, "reason_code": "same_source_similarity", "retained_representative_id": seen_id, "actual_similarity": sim, "threshold": similarity_threshold, "rank_before": rank})
@@ -339,8 +343,13 @@ def deduplicate_results(
             event("rag.candidate_transition", operation=operation, input_ids=before, output_ids=after,
                   input_candidate_ids=before, output_candidate_ids=after, removed=removed,
                   threshold=similarity_threshold if operation == "dedup_same_source_similarity" else None,
-                  rule_version="character_set_jaccard_gt_0.85_v1" if operation == "dedup_same_source_similarity" else "exact_id_v1")
+                  rule_version="same_source_duplicate_score_gt_threshold_v1" if operation == "dedup_same_source_similarity" else "exact_id_v1")
     return deduplicated
+
+
+def same_source_duplicate_score(text1: str, text2: str) -> float:
+    """Score text equivalence for same-source deduplication."""
+    return jaccard_similarity(text1, text2)
 
 
 def jaccard_similarity(text1: str, text2: str) -> float:
@@ -689,6 +698,9 @@ class RetrievalService:
 
         # 按分数排序
         all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
+        all_results = rsi_code_policy.order_candidates(
+            rsi_code_policy.order_vector_retrieval, all_results,
+            priority=lambda row: row.get("score", 0))
         all_results = all_results[:top_k]
 
         latency = (time.time() - start_time) * 1000
@@ -1328,6 +1340,9 @@ class RetrievalService:
                          'bm25_latency_ms': bm25_latency})
 
         fused = weighted_rrf(vector_results, bm25_results, vector_weight, bm25_weight)
+        fused = rsi_code_policy.order_candidates(
+            rsi_code_policy.order_hybrid_fusion, fused,
+            priority=lambda row: row["rrf_score"])
         selected = fused[:top_k]
         if enabled():
             vector_ids = list(dict.fromkeys(r["id"] for r in vector_results))

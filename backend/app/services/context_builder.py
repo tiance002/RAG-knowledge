@@ -2,6 +2,7 @@
 import hashlib
 from app.services.request_stage_timing import benchmark_timed
 from pathlib import PurePath
+from app.services import rsi_code_policy
 
 
 def content_hash(text):
@@ -121,6 +122,24 @@ def build_chat_context(results, format_citation, strategy='EXPANDED_CONTENT'):
         mapping_unknown |= mapping_status == 'UNKNOWN'
         if expanded and strategy == 'EXPANDED_CONTENT' and members is not None:
             selected = members
+            if mapping_status == 'VERIFIED':
+                optional_positions = []
+                first_source_pending = not citations
+                for i, member in enumerate(members):
+                    if first_source_pending:
+                        text, has_image = evidence_text(member)
+                        if member.get('id') and text and not has_image and member.get('content_type') != 'image':
+                            first_source_pending = False
+                        continue
+                    if member['id'] not in actual_seeds and member.get('relation') == 'neighbor':
+                        optional_positions.append(i)
+                ordered = rsi_code_policy.order_candidates(
+                    rsi_code_policy.order_context_builder,
+                    [members[i] for i in optional_positions],
+                    priority=lambda member: member.get('original_index'))
+                selected = list(members)
+                for i, member in zip(optional_positions, ordered):
+                    selected[i] = member
         elif expanded:
             original = row.get('original_content')
             selected = [{**row, 'content': original}] if isinstance(original, str) and original.strip() else []

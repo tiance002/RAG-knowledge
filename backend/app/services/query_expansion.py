@@ -4,6 +4,7 @@ from collections import Counter
 from typing import Iterable, List
 
 from app.services.bm25 import tokenize
+from app.services import rsi_code_policy
 
 
 def distinct_queries(queries: Iterable[str]) -> List[str]:
@@ -41,5 +42,7 @@ def expand_queries(queries: Iterable[str], max_queries: int = 5) -> List[str]:
             proposals.extend((" ".join(terms[:middle]), " ".join(terms[middle:])))
         proposals.extend(terms)
     base_keys = {" ".join(q.split()).casefold() for q in base}
-    return [q for q in distinct_queries(proposals)
-            if " ".join(q.split()).casefold() not in base_keys][:limit]
+    variants = [q for q in distinct_queries(proposals)
+                if " ".join(q.split()).casefold() not in base_keys][:limit]
+    return rsi_code_policy.order_candidates(
+        rsi_code_policy.order_query_processing, variants)

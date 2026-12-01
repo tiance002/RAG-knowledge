@@ -255,3 +255,25 @@ def test_parent_citation_type_is_actual_parent_and_seed_tampering_is_unverified(
     assert citations[0]['chunk_id']=='p' and citations[0]['chunk_type']=='parent'
     row['context_group']['seed_evidence_ids']=['unrelated-child']
     assert _verified_members(row) is None
+
+
+def test_rsi_context_reorders_only_optional_verified_members(monkeypatch):
+    from app.services import rsi_code_policy
+    from app.services.context_builder import content_hash
+
+    ordered = [('seed', 'alpha', 'seed'), ('n1', 'beta', 'neighbor'), ('n2', 'gamma', 'neighbor')]
+    members = [
+        dict(id=cid, file_id='f', content=text, content_hash=content_hash(text),
+             relation=relation, original_index=i)
+        for i, (cid, text, relation) in enumerate(ordered)
+    ]
+    body = '\n'.join(member['content'] for member in members)
+    source = dict(id='seed', file_id='f', content=body, is_expanded=True,
+                  context_group=dict(context_group_id='group:seed', seed_evidence_ids=['seed'],
+                                     original_expanded_hash=content_hash(body), source_members=members))
+    monkeypatch.setattr(rsi_code_policy, 'order_context_builder', lambda size, priorities: list(reversed(range(size))))
+    citations, summary = build_chat_context([source], lambda row, text: dict(chunk_id=row['id'], fileId=row['file_id']))
+    assert [c['chunk_id'] for c in citations] == ['seed', 'n2', 'n1']
+    assert [c['content'] for c in citations] == ['alpha', 'gamma', 'beta']
+    assert summary['source_mapping_status'] == 'VERIFIED'
+    assert source['content'] == body

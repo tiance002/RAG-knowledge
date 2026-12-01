@@ -3,6 +3,7 @@ import asyncio
 import threading
 import weakref
 from app.services.request_stage_timing import benchmark_timed
+from app.services import rsi_code_policy
 from app.services.observability import event, candidates as observe_candidates, observe, model_response, enabled, snapshot
 """
 Rerank 服务模块
@@ -684,6 +685,10 @@ def _batch_rerank_steps(
         if r.get("rerank_score") is None or r["rerank_score"] >= score_threshold
     ]
 
+    # Policy may reorder only already scored/threshold-eligible candidates.
+    filtered_results = rsi_code_policy.order_candidates(
+        rsi_code_policy.order_rerank, filtered_results,
+        priority=lambda row: candidate_rank_key(row)[1])
     observe_candidates("rerank.filtered", filtered_results)
     if enabled():
         before = [r.get("id", r.get("chunk_id")) for r in all_results]

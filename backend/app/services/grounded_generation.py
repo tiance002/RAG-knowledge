@@ -1,6 +1,7 @@
 """Buffered generation using only the actual selected, source-linked evidence."""
 import asyncio
 from app.services.request_stage_timing import benchmark_timed
+from app.services import rsi_code_policy
 import os
 import re
 from urllib.parse import urlsplit
@@ -280,6 +281,19 @@ def prepare_grounded_request(llm, messages, citations, *, spreadsheet_context=No
             request[0] = {'role': 'system', 'content': prompt + '\n\n' + preference_policy}
         return request
     protected = ([spreadsheet_context.citation_index - 1] if spreadsheet_context is not None else [])
+    # Packing always protects the first result. Keep it and the existing
+    # native-proof slots fixed while reordering optional evidence.
+    citations = list(citations)
+    eligible_positions = [i for i, citation in enumerate(citations)
+        if i > 0 and i not in protected
+        and citation.get('source_type') not in ('source_native_table_expansion', 'native_source_expansion')
+        and isinstance(citation.get('content'), str) and citation['content'].strip()]
+    ordered = rsi_code_policy.order_candidates(
+        rsi_code_policy.order_grounded_generation,
+        [citations[i] for i in eligible_positions],
+        priority=lambda citation: citation.get('rerank_score', citation.get('score')))
+    for position, citation in zip(eligible_positions, ordered):
+        citations[position] = citation
     history, selected, request, summary = pack_grounded_request(messages, citations, build,
         limit=get_settings().GROUNDED_REQUEST_MAX_CHARS, protected_indices=protected)
     enforce_request_budget(request)

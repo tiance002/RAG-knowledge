@@ -5,6 +5,7 @@ from app.core.config import get_settings
 from app.services.context_builder import source_member, content_hash
 from app.services.observability import event
 from app.services.parent_child import supported_child
+from app.services import rsi_code_policy
 
 
 def expand_parent_context(top_chunks, session, *, window_size=None,
@@ -57,12 +58,16 @@ def expand_parent_context(top_chunks, session, *, window_size=None,
         key=lambda group: (relevance(group['row']), -group['first_rank']),
         reverse=True,
     )
-    parent_rank = 0
+    # Allocate optional verified parents without moving mandatory seed groups.
+    parent_groups = rsi_code_policy.order_candidates(
+        rsi_code_policy.order_parent_neighbor,
+        [group for group in ranked_groups if group['parent']],
+        priority=lambda group: relevance(group['row'])[1])
+    parent_ranks = {id(group): rank for rank, group in enumerate(parent_groups, 1)}
     for group in ranked_groups:
         if group['parent']:
-            parent_rank += 1
-            group['parent_selection_rank'] = parent_rank
-            group['parent_selected'] = parent_rank <= parent_limit
+            group['parent_selection_rank'] = parent_ranks[id(group)]
+            group['parent_selected'] = group['parent_selection_rank'] <= parent_limit
             group['parent_selection_reason'] = 'SELECTED_BY_CHILD_SCORE' if group['parent_selected'] else 'PARENT_LIMIT'
         else:
             group['parent_selection_rank'] = None

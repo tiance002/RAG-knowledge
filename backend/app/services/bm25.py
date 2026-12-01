@@ -22,6 +22,7 @@ from sqlalchemy.orm import load_only
 from app.models import BM25Posting, ChunkIndex, IndexStats, DocumentChunk, FileDocument, FileStatus, generate_uuid
 from app.core.config import get_settings
 from app.services.performance_timing import timed_stage
+from app.services import rsi_code_policy
 
 settings = get_settings()
 
@@ -491,6 +492,8 @@ class BM25Index:
             if score > 0:
                 ranked.append((score, order, chunk_id))
         ranked.sort(key=lambda hit: (-hit[0], hit[1], hit[2]))
+        ranked = rsi_code_policy.order_candidates(
+            rsi_code_policy.order_bm25, ranked, priority=lambda hit: hit[0])
         return [{"chunk_id": chunk_id, "bm25_score": score} for score, _, chunk_id in ranked[:top_k]]
 
     def _calculate_bm25(

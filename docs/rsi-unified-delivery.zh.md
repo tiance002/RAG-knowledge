@@ -1,0 +1,40 @@
+# RSI 统一交付与连续迭代
+
+## 开发基线
+
+以本分支作为后续 RSI 改动的入口。产品基线为 `e925aa007a6b397c8b7e10f03f34f6ff9465e49a`。RSI 核心从 `codex/rsi-s2@78f7ef281f38fc41c2e4263a160c4da92a694863` 迁入，并补入该工作树未跟踪的调度、候选、父代选择及测试源码。Windows QA、Judge 和度量脚本从原本机 F5 工具目录迁入 `scripts/rsi_host_tools/`。从产品实验副本只迁入八个中性排序接缝、受保护位置的回归用例，并增加同源去重评分接缝。
+
+候选准备、任务状态、评测证据和 Git 分支各自保留现有身份。题集、Gold、SQLite、Chroma、私有回执和预算账本仍由本地运行材料提供。把代码写入 Git 不会改变历史候选哈希或既有授权。老计划保留其原始脚本哈希和运行绑定。新计划使用本分支的脚本重新生成。
+
+| 用途 | 仓库入口 | 要点 |
+| --- | --- | --- |
+| 本地任务调度 | [run_rsi_scheduler.py](../scripts/run_rsi_scheduler.py)、[scheduling_app.py](../rsik/scheduling_app.py) | 独立的 `rsi.generate`、`rsi.grade`、`rsi.control` 队列。Jobs 的 SQLite 保存租约、后继和 UNKNOWN |
+| 提示词与参数候选 | [run_rsi_prompt_parameter.py](../scripts/run_rsi_prompt_parameter.py)、[prepare_rsi_prompt_parameter.py](../scripts/prepare_rsi_prompt_parameter.py) | 候选与轮次配置冻结。真实派发按现有计划与授权校验 |
+| Windows QA / Judge | [scheduling_local_f5.py](../rsik/scheduling_local_f5.py)、[rsi_host_tools](../scripts/rsi_host_tools) | 默认使用仓库内工具，`RSI_F5_HOST_TOOLS` 可指定既有工具版本。运行数据由计划明确引用 |
+| 候选归档与父代选择 | [finalize_rsi_native_parent.py](../scripts/finalize_rsi_native_parent.py)、[select_rsi_followup_parent.py](../scripts/select_rsi_followup_parent.py)、[prepare_rsi_active_descendant.py](../scripts/prepare_rsi_active_descendant.py) | 按目标、独立核查和配对证据筛选。继续从冻结的父代接续，保留已有 Pareto 规则 |
+| 业务补丁 | [business_code_patch.py](../rsik/business_code_patch.py)、[rsi_code_policy.py](../backend/app/services/rsi_code_policy.py) | 八处排序接缝沿用表达式格式。同源去重支持受限函数体修改，校验目标、父代哈希和允许的 AST |
+| 定向代码回放 | [business_code_replay.py](../rsik/business_code_replay.py) | 先运行父代复现问题，再将诊断交给提案回调。候选在独立源码目录运行。保存逐题结果、候选清单、EventLog 和锚点 |
+
+## 本机检查
+
+从仓库根运行，使用已有 Python 环境。将临时目录和回执放在 D 盘。运行下列检查无需模型密钥或真实问答。
+
+```powershell
+$taskDir = 'D:\Codex工作区\RAG-RSI\RSI定向代码修复-20261201'
+$env:TEMP = $taskDir
+$env:TMP = $taskDir
+$env:PYTHONDONTWRITEBYTECODE = '1'
+python -B -m pytest -q -p no:cacheprovider --basetemp "$taskDir\pytest-s3" rsik/tests/test_business_code_patch.py rsik/tests/test_business_function_body.py rsik/tests/test_business_code_replay.py
+python -B -m scripts.run_rsi_scheduler --help
+python -B -m scripts.run_rsi_prompt_parameter --help
+python -B -m rsik.business_code_replay --help
+```
+
+代码回放的 `--panel` 接受带 `case_id`、`cohort`、`rows`、`expected_ids` 的逐题 JSON。面板须含 `target` 和 `guard`。候选 `--proposal` 使用 `component=retrieval_dedup`、对应 `path`、父代文件 `parent_sha256` 和 Python `body`。比较输入经冻结后实际进入 `RetrievalService.search`，此离线入口用固定检索返回替代数据库和 Provider。目标必须有可复现问题，保护用例的结果和证据转移必须保持一致。回放成功的质量状态是 `OFFLINE_VERIFIED`，正式问答结果是 `NOT_RUN`。
+
+下一轮继续使用实际目标和已审核证据。提示词、参数和历史 CODE 运行流程仍按原有授权检查。函数体候选的线上问答、真实 Token 权衡、父代晋级仍须对应的业务运行证据。受控 worker 拒绝未经批准的产品源码，产品默认同源去重评分继续委托原 Jaccard。
+
+Git 提交可独立审查。正式合并与部署仍分别由用户决定。
+
+
+需核对历史制品时，将 `RSI_FROZEN_DOCS_DIR` 设为原 `codex/rsi-s2` 工作树的 `docs` 目录。历史文件以只读方式校验，冻结哈希和判定标准按原测试执行。新批次仍需显式运行配置。累计账本必须是冻结配置指向的已存在账本，缺失或不一致时拒绝派发。

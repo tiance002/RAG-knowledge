@@ -148,3 +148,28 @@ def test_final_sse_citations_match_actual_provider_after_evidence_selection(monk
     assert final['request_budget']['delivered_citation_count']==2 and len(final['request_budget']['omitted_citations'])==1
     assert request_chars(sent[0])<=2000 and all(body in sent[0][0]['content'] for body in bodies[:2])
     assert bodies[2] not in sent[0][0]['content'] and len(sent)==1
+
+
+def test_rsi_grounded_reordering_keeps_original_protected_sources(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import grounded_generation, rsi_code_policy
+
+    monkeypatch.setattr(rsi_code_policy, 'order_grounded_generation',
+                        lambda size, priorities: list(reversed(range(size))))
+    messages = [dict(role='user', content='What is the fact?')]
+    citations = [
+        dict(chunk_id='seed', fileName='first source', content='required fact'),
+        dict(chunk_id='native', fileName='sheet', content='native fact', source_type='native_source_expansion'),
+        dict(chunk_id='earlier', fileName='large neighbor', content='b' * 2900, evidence_relation='neighbor'),
+        dict(chunk_id='later', fileName='short neighbor', content='c', evidence_relation='neighbor'),
+    ]
+    llm = SimpleNamespace(model='fake')
+    settings = grounded_generation.get_settings()
+    monkeypatch.setattr(settings, 'GROUNDED_REQUEST_MAX_CHARS', 10000)
+    uncropped = grounded_generation.prepare_grounded_request(llm, messages, citations)
+    assert [c['chunk_id'] for c in uncropped.citations] == ['seed', 'native', 'later', 'earlier']
+    monkeypatch.setattr(settings, 'GROUNDED_REQUEST_MAX_CHARS', uncropped.summary['request_chars'] - 1500)
+    prepared = grounded_generation.prepare_grounded_request(llm, messages, citations)
+    assert [c['chunk_id'] for c in prepared.citations][:2] == ['seed', 'native']
+    assert 'required fact' in prepared.messages[0]['content']
