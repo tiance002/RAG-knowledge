@@ -11,6 +11,7 @@ import re
 import shutil
 import time
 from time import monotonic as _qa_monotonic
+from time import monotonic as _lease_monotonic
 
 from .events import digest
 from .scheduling_jobs import Jobs, LostLease, SCHEDULE_SCOPE
@@ -192,15 +193,54 @@ def _handler_input(jobs, job):
 
 async def _run_one(jobs, job, handlers, lease_seconds, timeout_seconds, on_terminal):
     identity, token = job['job_id'], job['owner_token']
+    # Convert the persisted wall-clock expiry once; retries must not gain time
+    # when the wall clock moves backwards or when a renewal blocks on SQLite.
+    margin = min(1.0, lease_seconds / 10)
+    safe_until = _lease_monotonic() + max(0, job['lease_until'] - jobs.clock()) - margin
+
     async def renew():
+        nonlocal safe_until
+        delay, backoff = lease_seconds / 3, min(.05, lease_seconds / 10)
         while True:
-            await asyncio.sleep(lease_seconds / 3)
-            if not jobs.heartbeat(identity, token, lease_seconds=lease_seconds):
+            remaining = safe_until - _lease_monotonic()
+            if remaining <= 0:
                 return
-    beat = asyncio.create_task(renew())
-    try:
-        result = await asyncio.wait_for(handlers[job['kind']](
+            await asyncio.sleep(min(delay, remaining))
+            remaining = safe_until - _lease_monotonic()
+            if remaining <= 0:
+                return
+            started = _lease_monotonic()
+            try:
+                # A slow/locked database must not block handler cancellation.
+                renewed = await asyncio.wait_for(asyncio.to_thread(
+                    jobs.heartbeat, identity, token, lease_seconds=lease_seconds), remaining)
+            except Exception:
+                # Heartbeat failures are independent of handler failures. Retry
+                # only inside the last confirmed lease's conservative deadline.
+                delay = min(backoff, 1.0)
+                backoff = min(backoff * 2, 1.0)
+                continue
+            if not renewed or _lease_monotonic() >= safe_until:
+                return
+            safe_until = started + lease_seconds - margin
+            delay, backoff = lease_seconds / 3, min(.05, lease_seconds / 10)
+
+    async def execute():
+        return await asyncio.wait_for(handlers[job['kind']](
             {**job,'inputs':_handler_input(jobs,job)}, TaskContext(jobs,job)), timeout_seconds)
+
+    if _lease_monotonic() >= safe_until:
+        return
+    beat = asyncio.create_task(renew())
+    handler = asyncio.create_task(execute())
+    try:
+        completed, _ = await asyncio.wait((handler, beat), return_when=asyncio.FIRST_COMPLETED)
+        if beat in completed or _lease_monotonic() >= safe_until:
+            # Leave the authoritative row/dispatch state for fenced recovery.
+            # Even a cancellation cleanup that returns a receipt cannot publish
+            # through this owner after execution authority became uncertain.
+            return
+        result = await handler
         if not isinstance(result, dict):
             raise ValueError('Task result must be an object')
         successors = ()
@@ -231,8 +271,9 @@ async def _run_one(jobs, job, handlers, lease_seconds, timeout_seconds, on_termi
         except LostLease:
             return
     finally:
+        handler.cancel()
         beat.cancel()
-        await asyncio.gather(beat,return_exceptions=True)
+        await asyncio.gather(handler, beat, return_exceptions=True)
     if on_terminal is not None:
         # Publish QA's successor immediately. A slow sibling must not hold it.
         await asyncio.to_thread(on_terminal)

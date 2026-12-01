@@ -1,4 +1,5 @@
 """Bounded model-generated search history; no source/question/Gold forwarding."""
+from copy import deepcopy
 from .contracts import ContractError,object_fields,text,string_list
 import re,math
 
@@ -78,9 +79,19 @@ def remember(memory,key,round_number,item, *, objective_profile=None, compatibil
     previous=next((entry for entry in entries if entry['selector_sha256']==key
                    and {field: entry.get(field) for field in metadata} == metadata
                    and ('objective_profile' in entry) == bool(metadata)), None)
+    retained = previous.get('retained_evidence') if previous else None
+    if previous and retained is None and _usable_evidence(previous['history']):
+        # A legacy archive proves its latest observation only.
+        retained = {'history': previous['history'], 'last_round': previous['last_round'], 'attempts': 1}
+    if _usable_evidence(item):
+        repeated_failure = retained and _confirmed_negative(retained['history']) and _confirmed_negative(item)
+        retained = {'history': item, 'last_round': round_number,
+                    'attempts': retained['attempts'] + 1 if repeated_failure else 1}
     if previous:entries.remove(previous)
     entry={'selector_sha256':key,'first_round':previous['first_round'] if previous else round_number,
            'last_round':round_number,'attempts':previous['attempts']+1 if previous else 1,'history':item, **metadata}
+    if retained is not None:
+        entry['retained_evidence'] = deepcopy(retained)
     entries.append(entry)
     memory['rounds']=round_number
     return entry
@@ -98,6 +109,25 @@ def _confirmed_negative(item):
     return (item['outcome'] == 'REJECTED' and item.get('quality_verdict') == 'REJECTED'
             and item.get('execution_status') == 'COMPLETED' and item.get('failure_origin') == 'CANDIDATE'
             and bool(codes & {'FACT_LOSS', 'LOCAL_REGRESSION', 'EXEC_FAULT'}))
+
+
+def _completed_observation(history):
+    return (history['outcome'] in {'NO_GAIN', 'OBSERVED', 'VALIDATED'}
+            and history.get('execution_status', 'COMPLETED') == 'COMPLETED'
+            and history.get('failure_origin', 'NONE') == 'NONE')
+
+
+def _usable_evidence(history):
+    return _confirmed_negative(history) or _completed_observation(history)
+
+
+def _evidence_entry(entry):
+    retained = entry.get('retained_evidence')
+    if retained is not None and (
+            _confirmed_negative(retained['history']) or not _usable_evidence(entry['history'])):
+        # Use the age and count of retained evidence, excluding process retries.
+        return {**entry, **retained}
+    return entry
 
 
 def memory_applicable(entry, *, objective_profile=None, compatibility_fingerprint=None, component=None):
@@ -126,7 +156,7 @@ def validate_memory_archive(memory):
     seen = set()
     for entry in memory['entries']:
         object_fields(entry, ('selector_sha256', 'first_round', 'last_round', 'attempts', 'history'),
-                      ('objective_profile', 'compatibility_fingerprint', 'component'))
+                      ('objective_profile', 'compatibility_fingerprint', 'component', 'retained_evidence'))
         if 'objective_profile' in entry:
             from .objectives import validate_profile
             validate_profile(entry['objective_profile'])
@@ -139,7 +169,7 @@ def validate_memory_archive(memory):
             raise ContractError('INVALID_AUTONOMY_MEMORY')
         from .state import digest
         identity = digest({key: value for key, value in entry.items()
-                           if key not in {'first_round', 'last_round', 'attempts', 'history'}})
+                           if key not in {'first_round', 'last_round', 'attempts', 'history', 'retained_evidence'}})
         if identity in seen:
             raise ContractError('INVALID_AUTONOMY_MEMORY')
         seen.add(identity)
@@ -152,6 +182,17 @@ def validate_memory_archive(memory):
             shortened[field] = shortened[field][:96]
         public['history'] = shortened
         validate_search_memory({**memory, 'entries': [public]})
+        if 'retained_evidence' in entry:
+            retained = entry['retained_evidence']
+            object_fields(retained, ('history', 'last_round', 'attempts'))
+            validate_history([retained['history']])
+            if (not _usable_evidence(retained['history'])
+                    or type(retained['last_round']) is not int or type(retained['attempts']) is not int
+                    or not entry['first_round'] <= retained['last_round'] <= entry['last_round']
+                    or not 1 <= retained['attempts'] <= entry['attempts']
+                    or (_usable_evidence(entry['history']) and
+                        (retained['history'] != entry['history'] or retained['last_round'] != entry['last_round']))):
+                raise ContractError('INVALID_AUTONOMY_MEMORY')
     validate_search_memory({**memory, 'entries': []})
     return memory
 
@@ -159,16 +200,14 @@ def validate_memory_archive(memory):
 def project_search_memory(memory, *, recent=(), objective_profile=None, compatibility_fingerprint=None, component=None):
     """Project scoped evidence; process failures remain in the local archive."""
     recent=list(recent)
-    candidates = [entry for entry in memory['entries'] if memory_applicable(
+    archived_evidence = map(_evidence_entry, memory['entries'])
+    candidates = [entry for entry in archived_evidence if memory_applicable(
         entry, objective_profile=objective_profile, compatibility_fingerprint=compatibility_fingerprint,
         component=component)]
     failures = [e for e in candidates if _confirmed_negative(e['history'])]
     frequent=sorted(failures,key=lambda e:(-e['attempts'],e['first_round'],e['selector_sha256']))[:4]
     chosen={e['selector_sha256']:e for e in frequent}
-    observations = [e for e in candidates if _confirmed_negative(e['history']) or (
-        e['history']['outcome'] in {'NO_GAIN', 'OBSERVED', 'VALIDATED'}
-        and e['history'].get('execution_status', 'COMPLETED') == 'COMPLETED'
-        and e['history'].get('failure_origin', 'NONE') == 'NONE')]
+    observations = [e for e in candidates if _usable_evidence(e['history'])]
     for entry in sorted(observations,key=lambda e:(-e['last_round'],e['selector_sha256'])):
         if len(chosen)>=MEMORY_LIMIT:break
         chosen.setdefault(entry['selector_sha256'],entry)

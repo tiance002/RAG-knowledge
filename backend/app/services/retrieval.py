@@ -284,13 +284,13 @@ def deduplicate_results(
 
     策略：
     1. ID 去重
-    2. 同一来源内的内容相似度去重（基于 Jaccard 相似度）
+    2. 同一来源内的非空文本等价去重（仅统一 CRLF 换行）
 
     不同文件可能使用同一模板但包含不同事实；即使文本相似，也不能
     用一个文件的引用替代另一个文件。来源未知时保留结果。
     """
     seen_ids = set()
-    seen_contents = []
+    source_contents = {}
     deduplicated = []
     exact_removed = []
     similar_removed = []
@@ -309,25 +309,25 @@ def deduplicate_results(
         is_duplicate = False
         file_id = r.get("file_id")
         kb_id = r.get("kb_id")
-        for seen_file_id, seen_kb_id, seen, seen_id in seen_contents:
-            if not file_id or not seen_file_id or not kb_id or not seen_kb_id:
-                continue
-            if file_id != seen_file_id or kb_id != seen_kb_id:
-                continue
+        comparable = file_id and kb_id and isinstance(content, str) and content
+        source_key = (file_id, kb_id) if comparable else None
+        numeric_literals = re.findall(r'[+\-−]?\d+(?:[.,]\d+)*', content) if comparable else ()
+        for seen, seen_id, seen_numbers in source_contents.get(source_key, ()):
             # Character sets lose order and multiplicity (100 vs 001).
             # Different numeric literals are distinct evidence regardless of
             # approximate text similarity.
-            if re.findall(r'[+\-−]?\d+(?:[.,]\d+)*', content) != re.findall(r'[+\-−]?\d+(?:[.,]\d+)*', seen):
+            if numeric_literals != seen_numbers:
                 continue
             sim = same_source_duplicate_score(content, seen)
-            if sim > similarity_threshold:
+            if sim > 0.0 and sim > similarity_threshold:
                 is_duplicate = True
                 similar_removed.append({"candidate_id": chunk_id, "reason_code": "same_source_similarity", "retained_representative_id": seen_id, "actual_similarity": sim, "threshold": similarity_threshold, "rank_before": rank})
                 break
 
         if not is_duplicate:
             seen_ids.add(chunk_id)
-            seen_contents.append((file_id, kb_id, content, chunk_id))
+            if source_key is not None:
+                source_contents.setdefault(source_key, []).append((content, chunk_id, numeric_literals))
             deduplicated.append(r)
 
     if enabled():
@@ -343,13 +343,17 @@ def deduplicate_results(
             event("rag.candidate_transition", operation=operation, input_ids=before, output_ids=after,
                   input_candidate_ids=before, output_candidate_ids=after, removed=removed,
                   threshold=similarity_threshold if operation == "dedup_same_source_similarity" else None,
-                  rule_version="same_source_duplicate_score_gt_threshold_v1" if operation == "dedup_same_source_similarity" else "exact_id_v1")
+                  rule_version="same_source_positive_duplicate_score_gt_threshold_v2" if operation == "dedup_same_source_similarity" else "exact_id_v1")
     return deduplicated
 
 
 def same_source_duplicate_score(text1: str, text2: str) -> float:
     """Score text equivalence for same-source deduplication."""
-    return jaccard_similarity(text1, text2)
+    if not text1 or not text2:
+        return 0.0
+    if text1.replace("\r\n", "\n") == text2.replace("\r\n", "\n"):
+        return 1.0
+    return 0.0
 
 
 def jaccard_similarity(text1: str, text2: str) -> float:

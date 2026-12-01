@@ -1,8 +1,11 @@
+import ast
 from hashlib import sha256
 import json
 from pathlib import Path
 
-from rsik.business_code_patch import RETRIEVAL_PATH
+import pytest
+
+from rsik.business_code_patch import RETRIEVAL_PATH, read_application_sources
 from rsik.business_code_replay import evaluate_repair
 from rsik.events import EventLog
 
@@ -14,6 +17,33 @@ if text1 == text2:
     return 1.0
 return 0.0
 """
+
+
+
+@pytest.fixture(scope="module")
+def legacy_root(tmp_path_factory):
+    """Freeze the historical scorer, keeping current routes/provenance checks.
+
+    This test-only staged app needs no Git executable or historical checkout.
+    Production defaults must not erase the historical fault being replayed.
+    """
+    root = tmp_path_factory.mktemp("legacy-jaccard-parent")
+    sources = read_application_sources(ROOT)
+    source = sources[RETRIEVAL_PATH.as_posix()].decode("utf-8")
+    lines = source.splitlines(keepends=True)
+    scorer = next(node for node in ast.parse(source).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "same_source_duplicate_score")
+    lines[scorer.lineno - 1:scorer.end_lineno] = [
+        'def same_source_duplicate_score(text1: str, text2: str) -> float:\n'
+        '    """Frozen historical character-set Jaccard policy."""\n'
+        '    return jaccard_similarity(text1, text2)\n'
+    ]
+    sources[RETRIEVAL_PATH.as_posix()] = "".join(lines).encode("utf-8")
+    for relative, data in sources.items():
+        destination = root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+    return root
 
 
 def _case(case_id, texts, expected, *, cohort="target", file_ids=("file", "file"),
@@ -56,8 +86,8 @@ def _proposal(diagnosis, body=EXACT_BODY):
     }
 
 
-def test_the_repair_reproduces_four_faults_and_preserves_six_guards(tmp_path):
-    before = sha256((ROOT / RETRIEVAL_PATH).read_bytes()).hexdigest()
+def test_the_repair_reproduces_four_faults_and_preserves_six_guards(tmp_path, legacy_root):
+    before = sha256((legacy_root / RETRIEVAL_PATH).read_bytes()).hexdigest()
 
     def propose(diagnosis):
         assert [row["case_id"] for row in diagnosis["failed_targets"]] == [
@@ -67,13 +97,13 @@ def test_the_repair_reproduces_four_faults_and_preserves_six_guards(tmp_path):
         return _proposal(diagnosis)
 
     trial = tmp_path / "trial"
-    result = evaluate_repair(ROOT, trial, example_panel(), propose)
+    result = evaluate_repair(legacy_root, trial, example_panel(), propose)
     assert result["status"] == "OFFLINE_VERIFIED"
     assert result["final_answer_quality"] == "NOT_RUN"
     assert result["provider_calls"] == 0
     assert len(result["cases"]) == 10 and all(row["passed"] for row in result["cases"])
     assert all(row["parent_ids"] == ["a"] for row in result["cases"] if row["cohort"] == "target")
-    assert sha256((ROOT / RETRIEVAL_PATH).read_bytes()).hexdigest() == before == result["parent_sha256"]
+    assert sha256((legacy_root / RETRIEVAL_PATH).read_bytes()).hexdigest() == before == result["parent_sha256"]
     events = EventLog(trial / "events.sqlite3")
     assert [row["idempotency_key"] for row in events.read()] == [
         "input", "parent", "diagnosis", "proposal", "candidate", "result",
@@ -84,8 +114,8 @@ def test_the_repair_reproduces_four_faults_and_preserves_six_guards(tmp_path):
             if digest != manifest["candidate_files"][path]] == [RETRIEVAL_PATH.as_posix()]
 
 
-def test_valid_syntax_does_not_override_guard_regressions(tmp_path):
-    result = evaluate_repair(ROOT, tmp_path / "trial", example_panel(),
+def test_valid_syntax_does_not_override_guard_regressions(tmp_path, legacy_root):
+    result = evaluate_repair(legacy_root, tmp_path / "trial", example_panel(),
                              lambda diagnosis: _proposal(diagnosis, "return 0.0"))
     assert result["status"] == "OFFLINE_REJECTED"
     assert [row["case_id"] for row in result["cases"] if not row["passed"]] == ["true-copy"]

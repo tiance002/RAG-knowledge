@@ -183,3 +183,45 @@ def test_autonomous_wires_owner_objective_and_hash_bound_prior_memory(tmp_path, 
     assert saved['entries'][0] == memory['entries'][0]
     assert saved['entries'][1]['objective_profile'] == objective
     assert source.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_confirmed_failure_survives_process_retry_without_changing_scope(legacy):
+    memory = archive()
+    key = 'f' * 64
+    remember(memory, key, 1, feedback('REJECTED'), **scope())
+    if legacy:
+        memory['entries'][0].pop('retained_evidence')
+    timeout = history_item(None, 'INCONCLUSIVE', ['INFRA_FAILURE'],
+                           execution_status='FAILED', failure_origin='INFRASTRUCTURE')
+    remember(memory, key, 2, timeout, **scope())
+    remember(memory, key, 3, history_item(None, 'NOT_EVALUATED', ['UNKNOWN']), **scope())
+    stored = validate_memory_archive(memory)['entries'][0]
+    assert stored['history']['outcome'] == 'NOT_EVALUATED'
+    assert (stored['attempts'], stored['last_round']) == (3, 3)
+    assert stored['retained_evidence'] == {
+        'history': feedback('REJECTED'), 'attempts': 1, 'last_round': 1,
+    }
+    projected = project_search_memory(memory, recent=[timeout], **scope())['entries'][0]
+    assert projected['history'] == feedback('REJECTED')
+    assert (projected['attempts'], projected['last_round']) == (1, 1)
+    assert 'retained_evidence' not in projected
+    assert outcomes(project_search_memory(memory, **scope(profile('shorter_cases', 2)))) == {'REJECTED'}
+    assert project_search_memory(memory, **scope(fingerprint='b' * 64))['entries'] == []
+    assert project_search_memory(memory, **scope(component='retrieval'))['entries'] == []
+
+    # A newly completed measurement can update the conclusion.
+    remember(memory, key, 4, feedback('VALIDATED'), **scope())
+    assert outcomes(project_search_memory(memory, **scope())) == {'VALIDATED'}
+    remember(memory, key, 5, timeout, **scope())
+    assert outcomes(project_search_memory(memory, **scope())) == {'VALIDATED'}
+    assert validate_memory_archive(memory)['entries'][0]['retained_evidence']['history'] == feedback('VALIDATED')
+
+
+def test_archive_rejects_infrastructure_failure_as_retained_evidence():
+    memory = archive()
+    remember(memory, 'f' * 64, 1, feedback('REJECTED'), **scope())
+    memory['entries'][0]['retained_evidence']['history'] = history_item(
+        None, 'INCONCLUSIVE', ['INFRA_FAILURE'], execution_status='FAILED', failure_origin='INFRASTRUCTURE')
+    with pytest.raises(ContractError):
+        validate_memory_archive(memory)

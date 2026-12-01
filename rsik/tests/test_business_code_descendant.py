@@ -6,7 +6,7 @@ import pytest
 from rsik.business_code_patch import RETRIEVAL_PATH
 from rsik.business_code_replay import evaluate_descendant, evaluate_repair, verify_replay_parent
 from rsik.events import EventLog
-from rsik.tests.test_business_code_replay import ROOT, _case, _proposal, example_panel
+from rsik.tests.test_business_code_replay import ROOT, _case, _proposal, example_panel, legacy_root
 
 
 CRLF_BODY = r'''if not text1 or not text2:
@@ -25,9 +25,9 @@ def _pins(run):
 
 
 @pytest.fixture(scope="module")
-def first_trial(tmp_path_factory):
+def first_trial(tmp_path_factory, legacy_root):
     run = tmp_path_factory.mktemp("initial") / "trial"
-    result = evaluate_repair(ROOT, run, example_panel(), _proposal)
+    result = evaluate_repair(legacy_root, run, example_panel(), _proposal)
     assert result["status"] == "OFFLINE_VERIFIED"
     return run, result, _pins(run)
 
