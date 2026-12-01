@@ -38,3 +38,14 @@ Git 提交可独立审查。正式合并与部署仍分别由用户决定。
 
 
 需核对历史制品时，将 `RSI_FROZEN_DOCS_DIR` 设为原 `codex/rsi-s2` 工作树的 `docs` 目录。历史文件以只读方式校验，冻结哈希和判定标准按原测试执行。新批次仍需显式运行配置。累计账本必须是冻结配置指向的已存在账本，缺失或不一致时拒绝派发。
+
+## 离线 CODE 调度与接续
+
+`scripts.run_rsi_scheduler.submit-code` 将一份冻结的离线计划提交到原 Jobs 账本。执行器使用 `rsi.control` 队列和 `rsik.scheduling_code_replay:offline_code_factory`。启动 Worker、Beat 和 Reconcile 时使用同一个离线账本和隔离的 Redis 命名空间。Worker 只领取 CODE 任务，实际运行仍受容量采样和磁盘保护。提交计划时不连接 Redis。
+
+计划的 `schema_id` 为 `rsi-offline-code-schedule/v1`，`mode` 为 `OFFLINE`。使用原六字段 `identity`，并提供 `parent.source_sha256` 以及带绝对路径和原始文件 SHA-256 的 `panel`、`proposal`。由运行者通过 `--code-parent-root` 和 `--code-scratch-root` 指定可信源码根及回执根。二者也可以通过 `RSI_CODE_PARENT_ROOT`、`RSI_CODE_SCRATCH_ROOT` 设置。
+
+接续上一代时，在 `parent.replay` 提供相对回执根的 `run` 目录、`result_sha256`、`input_sha256`。回放先校验上一代的通过结果、冻结面板及候选源码清单，继承上代所有用例为保护组，再诊断本轮新问题。直接运行 `python -m rsik.business_code_replay` 时可用 `--parent-replay` 和两个回执哈希参数接续同样的候选。去重评分允许的字符串规范化限定为 CRLF 到 LF。
+
+`DONE` 表示 Jobs 已持久化本次回放结论。结论可为 `OFFLINE_VERIFIED` 或 `OFFLINE_REJECTED`。离线通过的候选只能用于后续离线验证。正式问答派发和父代晋级继续使用已有计划、独立评测和准入流程。
+

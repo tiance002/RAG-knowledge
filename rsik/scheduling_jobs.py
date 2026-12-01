@@ -413,10 +413,15 @@ class Jobs:
         reason = 'NATIVE_PRIOR_LAUNCH_UNSETTLED' if uncertain else 'OWNER_EXPIRED'
         self._finish(cx, row['job_id'], row['owner_token'], status, reason=reason)
 
-    def recover_expired(self, *, limit=100, scope=None, uncertain_attempts=()):
+    def recover_expired(self, *, limit=100, scope=None, uncertain_attempts=(), kind=None):
         """Recover expired owners, fencing exact externally inspected native attempts."""
         uncertain_attempts = set(uncertain_attempts)
         scope_sql, scope_args = _scope_sql(scope)
+        if kind is not None:
+            if not isinstance(kind, str) or not kind:
+                raise ValueError("Explicit nonempty job kind required")
+            scope_sql += " AND kind=?"
+            scope_args = (*scope_args, kind)
         with self.connection(write=True) as cx:
             rows = cx.execute('SELECT * FROM scheduling_jobs WHERE status=\'RUNNING\' AND lease_until<=? '
                               + scope_sql + ' ORDER BY lease_until LIMIT ?',
@@ -427,13 +432,19 @@ class Jobs:
             return len(rows)
 
     def publish_ready(self, send, *, limit=16, lease_seconds=30, republish_seconds=60,
-                      queue_windows=None, window=32, grade_backlog_limit=32, allowed_queues=None, scope=None):
+                      queue_windows=None, window=32, grade_backlog_limit=32, allowed_queues=None, scope=None,
+                      kind=None):
         if min(limit, window, lease_seconds, republish_seconds, grade_backlog_limit) <= 0:
             raise ValueError('publisher bounds must be positive')
         stamp = self.clock()
         claimed = []
         queue_windows = queue_windows or dict.fromkeys(QUEUES, window)
         scope_sql, scope_args = _scope_sql(scope)
+        if kind is not None:
+            if not isinstance(kind, str) or not kind:
+                raise ValueError("Explicit nonempty job kind required")
+            scope_sql += " AND kind=?"
+            scope_args = (*scope_args, kind)
         with self.connection(write=True) as cx:
             active = {queue: cx.execute('SELECT COUNT(*) FROM scheduling_jobs WHERE queue=? '
                       'AND (status=\'RUNNING\' OR (status=\'READY\' AND '

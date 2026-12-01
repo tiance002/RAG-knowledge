@@ -92,6 +92,20 @@ def _bounded_body(body):
     def argument(node):
         return isinstance(node, ast.Name) and node.id in {"text1", "text2"}
 
+    def text_operand(node):
+        if argument(node):
+            return True
+        # Line-ending normalization is the only admitted string operation.
+        return (
+            isinstance(node, ast.Call) and not node.keywords
+            and isinstance(node.func, ast.Attribute) and node.func.attr == "replace"
+            and argument(node.func.value)
+            and len(node.args) == 2
+            and [ast.dump(value) for value in node.args] == [
+                ast.dump(ast.Constant("\r\n")), ast.dump(ast.Constant("\n")),
+            ]
+        )
+
     def condition(node):
         if argument(node):
             return True
@@ -101,8 +115,8 @@ def _bounded_body(body):
             return all(condition(value) for value in node.values)
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
             values = [node.left, node.comparators[0]]
-            return (any(argument(value) for value in values)
-                    and all(argument(value) or (isinstance(value, ast.Constant) and type(value.value) is str
+            return (any(text_operand(value) for value in values)
+                    and all(text_operand(value) or (isinstance(value, ast.Constant) and type(value.value) is str
                                                and len(value.value) <= 128) for value in values))
         return isinstance(node, ast.Constant) and type(node.value) is bool
 
@@ -210,6 +224,20 @@ def prepare_business_patch(parent: bytes, proposal: dict) -> PreparedBusinessPat
                                  candidate.encode("utf-8"))
 
 
+def read_application_sources(root: Path) -> dict[str, bytes]:
+    """Read the exact Python inventory used for candidate materialization."""
+    root = Path(root).resolve(strict=True)
+    app_root = root / "backend/app"
+    if app_root.resolve(strict=True) != app_root or not app_root.is_dir():
+        raise ValueError("BUSINESS_POLICY_SOURCE_OUTSIDE_PARENT")
+    entries = {}
+    for path in sorted(app_root.rglob("*.py")):
+        if path.is_symlink() or not path.resolve().is_relative_to(app_root):
+            raise ValueError("BUSINESS_POLICY_SOURCE_OUTSIDE_PARENT")
+        entries[path.relative_to(root).as_posix()] = path.read_bytes()
+    return entries
+
+
 def stage_business_patch(parent_root: Path, destination: Path, proposal: dict) -> dict:
     """Stage an independent Python source candidate; retain exact parent/child manifests."""
     parent_root = Path(parent_root).resolve(strict=True)
@@ -219,12 +247,7 @@ def stage_business_patch(parent_root: Path, destination: Path, proposal: dict) -
     registered_path = _registered_path(proposal)
     if not (parent_root / registered_path).is_file():
         raise ValueError("BUSINESS_POLICY_FILE_MISSING")
-    entries = {}
-    for path in sorted((parent_root / "backend/app").rglob("*.py")):
-        if path.is_symlink() or not path.resolve().is_relative_to(parent_root / "backend/app"):
-            raise ValueError("BUSINESS_POLICY_SOURCE_OUTSIDE_PARENT")
-        data = path.read_bytes()
-        entries[path.relative_to(parent_root).as_posix()] = data
+    entries = read_application_sources(parent_root)
     path = registered_path.as_posix()
     if not entries.get(path):
         raise ValueError("BUSINESS_POLICY_FILE_MISSING")

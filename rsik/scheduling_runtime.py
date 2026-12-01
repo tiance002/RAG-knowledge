@@ -17,7 +17,7 @@ from .scheduling_jobs import Jobs, LostLease, SCHEDULE_SCOPE
 
 
 QUEUES = {'qa': 'rsi.generate', 'role': 'rsi.generate',
-          'judge': 'rsi.grade', 'control': 'rsi.control'}
+          'judge': 'rsi.grade', 'control': 'rsi.control', 'code_replay': 'rsi.control'}
 TERMINAL = {'DONE', 'FAILED', 'UNKNOWN'}
 BINDINGS = ('gold_sha256', 'rubric_sha256', 'judge_prompt_sha256')
 IDENTITY = ('experiment_id', 'round_id', 'candidate_id', 'stage', 'qid', 'repeat_id')
@@ -89,6 +89,8 @@ class TaskContext:
     job: dict
 
     async def call_provider(self, request_key, request, transport):
+        if self.job['kind'] == 'code_replay':
+            raise ValueError('OFFLINE_CODE_PROVIDER_CALL_DENIED')
         job_id, token = self.job['job_id'], self.job['owner_token']
         if not isinstance(request_key, str) or not request_key:
             raise ValueError('Provider request key required')
@@ -132,6 +134,8 @@ def _approved_scope(jobs):
 
 def ensure_controls(jobs):
     """Idempotently register the stage barrier once all QA and Judge work is terminal."""
+    if os.getenv("RSI_ADAPTER_FACTORY") == "rsik.scheduling_code_replay:offline_code_factory":
+        return
     scope = _approved_scope(jobs)
     if scope is None:
         return
@@ -319,8 +323,14 @@ async def run_delivery(jobs, job_id, queue, worker_id, handlers, capacity, *,
     if scope is None:
         return []
     first = jobs.get(job_id)
-    if first is None or QUEUES[first['kind']] != queue or _state(first) != 'READY':
+    if first is None or QUEUES.get(first['kind']) != queue or _state(first) != 'READY':
         return []
+    if (os.getenv('RSI_ADAPTER_FACTORY') == 'rsik.scheduling_code_replay:offline_code_factory'
+            and first['kind'] != 'code_replay'):
+        return []
+    if first['kind'] == 'code_replay':
+        from .scheduling_code_replay import check_offline_authority
+        check_offline_authority()
     if any(first['identity'].get(key) != value for key, value in scope.items()):
         return []
     slot_lock = None
@@ -384,6 +394,11 @@ def publish_available(jobs, publish, guard):
     scope = _approved_scope(jobs)
     if scope is None:
         return {'published': [], 'failed': []}
+    if os.getenv('RSI_ADAPTER_FACTORY') == 'rsik.scheduling_code_replay:offline_code_factory':
+        from .scheduling_code_replay import check_offline_authority
+        check_offline_authority()
+        return jobs.publish_ready(publish, queue_windows={'rsi.control': int(guard('rsi.control', 1))},
+                                  allowed_queues={'rsi.control'}, scope=scope, kind='code_replay')
     qa_limit = int(os.getenv('RSI_QA_CONCURRENCY','2'))
     if not 1 <= qa_limit <= 4:
         raise ValueError('QA concurrency must be between one and four')
@@ -427,7 +442,8 @@ def capacity_from_observation(data, *, now_ns=None):
 
 
 def capacity(queue, slots):
-    if queue == 'rsi.control':
+    if (queue == 'rsi.control' and os.getenv('RSI_ADAPTER_FACTORY') !=
+            'rsik.scheduling_code_replay:offline_code_factory'):
         return True
     try:
         data = json.loads(Path(os.environ['RSI_SCHEDULER_CAPACITY']).read_bytes())
@@ -478,6 +494,10 @@ def execute_job(job_id, queue, worker_id):
 
 
 def recover_interrupted_jobs(jobs, scope):
+    if os.getenv("RSI_ADAPTER_FACTORY") == "rsik.scheduling_code_replay:offline_code_factory":
+        from .scheduling_code_replay import check_offline_authority
+        check_offline_authority()
+        return jobs.recover_expired(scope=scope, kind="code_replay")
     uncertain = []
     if scope and os.getenv('RSI_ADAPTER_FACTORY') == 'rsik.scheduling_local_f5:local_factory':
         from .scheduling_local_f5 import native_qa_requires_review

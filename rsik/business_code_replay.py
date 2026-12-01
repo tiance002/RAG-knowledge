@@ -17,7 +17,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "rsik"
 
-from .business_code_patch import RETRIEVAL_PATH, stage_business_patch
+from .business_code_patch import RETRIEVAL_PATH, read_application_sources, stage_business_patch
 from .events import EventLog, canonical, digest
 from .locking import atomic_write
 
@@ -76,6 +76,11 @@ def _run_arm(root, experiment, panel):
 
 
 def evaluate_repair(parent_root, work_root, panel, propose):
+    """Reproduce a fault before proposing against a trusted source checkout."""
+    return _evaluate_repair(parent_root, work_root, panel, propose, {})
+
+
+def _evaluate_repair(parent_root, work_root, panel, propose, lineage):
     """Give a trusted proposer the observed fault; never dispatch a model internally."""
     parent_root = Path(parent_root).resolve(strict=True)
     work_root = Path(work_root).resolve()
@@ -93,7 +98,7 @@ def evaluate_repair(parent_root, work_root, panel, propose):
         log.append(name, "OFFLINE_CODE_" + name.upper(), payload,
                    evidence_hashes=[sha256(data).hexdigest()])
 
-    record("input", {"panel_sha256": digest(stable), "panel": stable, "parent_sha256": parent_sha})
+    record("input", {"panel_sha256": digest(stable), "panel": stable, "parent_sha256": parent_sha, **lineage})
     try:
         before = _run_arm(parent_root, work_root, stable)
         if before["source_sha256"] != parent_sha:
@@ -114,7 +119,7 @@ def evaluate_repair(parent_root, work_root, panel, propose):
         diagnosis = {
             "component": "retrieval_dedup", "path": RETRIEVAL_PATH.as_posix(),
             "function": "same_source_duplicate_score", "parent_sha256": parent_sha,
-            "panel_sha256": digest(stable), "failed_targets": failed_targets,
+            "panel_sha256": digest(stable), "failed_targets": failed_targets, **lineage,
         }
         record("diagnosis", diagnosis)
         proposal = propose(deepcopy(diagnosis))
@@ -148,6 +153,7 @@ def evaluate_repair(parent_root, work_root, panel, propose):
             "parent_sha256": parent_sha, "candidate_sha256": manifest["candidate_sha256"],
             "measurement": "offline_retrieval_search_with_frozen_route_rows",
             "provider_calls": 0, "final_answer_quality": "NOT_RUN", "cases": comparisons,
+            "live_parent_eligible": False, **lineage,
         }
         record("result", result)
         log.anchor(work_root / "event-anchor.json")
@@ -156,6 +162,84 @@ def evaluate_repair(parent_root, work_root, panel, propose):
         record("failure", {"error_type": type(exc).__name__, "detail": str(exc)})
         log.anchor(work_root / "event-anchor.json")
         raise
+
+
+def verify_replay_parent(parent_run, *, parent_result_sha256, parent_input_sha256):
+    """Verify a pinned successful offline replay and the complete candidate source."""
+    parent_run = Path(parent_run).resolve(strict=True)
+
+    def pinned_json(name, expected_sha):
+        path = parent_run / name
+        if path.is_symlink() or path.resolve(strict=True) != path:
+            raise ValueError("OFFLINE_CODE_PARENT_ARTIFACT_REDIRECTED")
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != expected_sha:
+            raise ValueError("OFFLINE_CODE_PARENT_RECEIPT_CHANGED")
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("OFFLINE_CODE_PARENT_RECEIPT_INVALID")
+        return value
+
+    result = pinned_json("result.json", parent_result_sha256)
+    if (result.get("status") != "OFFLINE_VERIFIED"
+            or result.get("measurement") != "offline_retrieval_search_with_frozen_route_rows"
+            or type(result.get("provider_calls")) is not int or result["provider_calls"] != 0
+            or result.get("final_answer_quality") != "NOT_RUN"
+            or result.get("live_parent_eligible", False) is not False):
+        raise ValueError("OFFLINE_CODE_PARENT_NOT_VERIFIED")
+    saved_input = pinned_json("input.json", parent_input_sha256)
+    panel = _checked_panel(saved_input.get("panel"))
+    cases = result.get("cases")
+    if (saved_input.get("panel_sha256") != digest(panel)
+            or saved_input.get("parent_sha256") != result.get("parent_sha256")
+            or not isinstance(cases, list) or len(cases) != len(panel)):
+        raise ValueError("OFFLINE_CODE_PARENT_PANEL_MISMATCH")
+    for row, case in zip(cases, panel, strict=True):
+        if (not isinstance(row, dict) or row.get("case_id") != case["case_id"]
+                or row.get("cohort") != case["cohort"] or row.get("passed") is not True
+                or row.get("candidate_ids") != case["expected_ids"]
+                or row.get("expected_ids") != case["expected_ids"]):
+            raise ValueError("OFFLINE_CODE_PARENT_PANEL_MISMATCH")
+
+    candidate_root = parent_run / "candidate"
+    path = candidate_root / "rsi-business-patch.json"
+    if candidate_root.resolve(strict=True) != candidate_root or path.resolve(strict=True) != path:
+        raise ValueError("OFFLINE_CODE_PARENT_ARTIFACT_REDIRECTED")
+    manifest = json.loads(path.read_bytes())
+    if not isinstance(manifest, dict):
+        raise ValueError("OFFLINE_CODE_PARENT_MANIFEST_MISMATCH")
+    candidate_id = manifest.pop("candidate_id", None)
+    expected_id = "RSI-BOUNDED-CODE-" + digest(manifest)[:20]
+    if (candidate_id != expected_id or candidate_id != result.get("candidate_id")
+            or manifest.get("schema") != "rsi-bounded-business-patch/v1"
+            or manifest.get("component") != "retrieval_dedup"
+            or manifest.get("path") != RETRIEVAL_PATH.as_posix()
+            or manifest.get("parent_sha256") != result.get("parent_sha256")
+            or manifest.get("candidate_sha256") != result.get("candidate_sha256")):
+        raise ValueError("OFFLINE_CODE_PARENT_MANIFEST_MISMATCH")
+    sources = {name: sha256(data).hexdigest()
+               for name, data in read_application_sources(candidate_root).items()}
+    if (sources != manifest.get("candidate_files")
+            or sources.get(RETRIEVAL_PATH.as_posix()) != result.get("candidate_sha256")):
+        raise ValueError("OFFLINE_CODE_PARENT_SOURCE_CHANGED")
+    return candidate_root, candidate_id, panel
+
+
+def evaluate_descendant(parent_run, work_root, panel, propose, *,
+                        parent_result_sha256, parent_input_sha256):
+    """Apply a new offline repair and reuse every previously verified case as a guard."""
+    candidate, parent_id, inherited = verify_replay_parent(
+        parent_run, parent_result_sha256=parent_result_sha256, parent_input_sha256=parent_input_sha256,
+    )
+    if not isinstance(panel, list):
+        raise ValueError("INVALID_OFFLINE_CODE_PANEL")
+    guards = [{**case, "cohort": "guard"} for case in inherited]
+    lineage = {
+        "parent_candidate_id": parent_id,
+        "parent_replay_result_sha256": parent_result_sha256,
+        "parent_replay_input_sha256": parent_input_sha256,
+    }
+    return _evaluate_repair(candidate, work_root, panel + guards, propose, lineage)
 
 
 def _worker(root):
@@ -209,14 +293,28 @@ def _worker(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--parent-root", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--parent-root", type=Path)
+    source.add_argument("--parent-replay", type=Path)
+    parser.add_argument("--parent-result-sha256")
+    parser.add_argument("--parent-input-sha256")
     parser.add_argument("--work-root", type=Path, required=True)
     parser.add_argument("--panel", type=Path, required=True)
     parser.add_argument("--proposal", type=Path, required=True)
     args = parser.parse_args()
     artifact = json.loads(args.proposal.read_text(encoding="utf-8-sig"))
     panel = json.loads(args.panel.read_text(encoding="utf-8-sig"))
-    result = evaluate_repair(args.parent_root, args.work_root, panel, lambda diagnosis: artifact)
+    if args.parent_replay:
+        if not args.parent_result_sha256 or not args.parent_input_sha256:
+            parser.error("--parent-replay requires both receipt hashes")
+        result = evaluate_descendant(
+            args.parent_replay, args.work_root, panel, lambda diagnosis: artifact,
+            parent_result_sha256=args.parent_result_sha256, parent_input_sha256=args.parent_input_sha256,
+        )
+    else:
+        if args.parent_result_sha256 or args.parent_input_sha256:
+            parser.error("Receipt hashes require --parent-replay")
+        result = evaluate_repair(args.parent_root, args.work_root, panel, lambda diagnosis: artifact)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["status"] == "OFFLINE_VERIFIED" else 1
 

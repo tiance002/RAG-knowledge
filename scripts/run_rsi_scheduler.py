@@ -16,6 +16,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", help="Absolute scheduler SQLite path; or RSI_SCHEDULER_DB")
     parser.add_argument("--adapter-factory", help="Trusted deployment module:factory")
+    parser.add_argument("--code-parent-root", help="Trusted offline CODE bootstrap source directory")
+    parser.add_argument("--code-scratch-root", help="Trusted offline CODE replay artifact directory")
     commands = parser.add_subparsers(dest="command", required=True)
     worker = commands.add_parser("worker")
     worker.add_argument("--queue", choices=("rsi.generate", "rsi.grade", "rsi.control"), required=True)
@@ -27,6 +29,8 @@ def main(argv=None):
     commands.add_parser("check")
     submit = commands.add_parser("submit")
     submit.add_argument("--plan", required=True, help="Prepared plan JSON; submission does not authorize model calls")
+    submit_code = commands.add_parser("submit-code")
+    submit_code.add_argument("--plan", required=True, help="SHA-pinned offline CODE plan JSON")
     args = parser.parse_args(argv)
 
     db = args.db or os.environ.get("RSI_SCHEDULER_DB", "")
@@ -35,6 +39,19 @@ def main(argv=None):
     os.environ["RSI_SCHEDULER_DB"] = str(Path(db).resolve())
     if args.adapter_factory:
         os.environ["RSI_ADAPTER_FACTORY"] = args.adapter_factory
+
+    for argument, variable in ((args.code_parent_root, "RSI_CODE_PARENT_ROOT"),
+                               (args.code_scratch_root, "RSI_CODE_SCRATCH_ROOT")):
+        if argument is not None:
+            if not Path(argument).is_absolute():
+                parser.error("Trusted CODE roots must be absolute")
+            os.environ[variable] = str(Path(argument).resolve(strict=True))
+    if args.command == "submit-code":
+        from rsik.scheduling_code_replay import submit_code_plan
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8-sig"))
+        result = submit_code_plan(plan, str(Path(db).resolve()))
+        print(json.dumps({"job_id": result, "queue": "rsi.control", "provider_calls": 0}))
+        return 0
 
     from rsik.scheduling_app import get_app, send_job
     app = get_app()
